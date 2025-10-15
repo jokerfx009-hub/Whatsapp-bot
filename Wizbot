@@ -1,0 +1,163 @@
+/* Simple WhatsApp bot using Baileys (WhatsApp Web API) + Express so you can "link" to it
+
+Features:
+
+Connects to WhatsApp using QR (persists auth to ./auth_info_multi.json)
+
+Serves QR as terminal output and /qr PNG endpoint while pairing
+
+Listens for incoming messages and responds to basic commands: !ping, !echo, !help
+
+Exposes an HTTP API POST /send to send messages programmatically (useful to "link" other services)
+
+
+
+Requirements:
+
+Node 18+ recommended
+
+npm install @adiwajshing/baileys express qrcode body-parser
+
+
+How to run:
+
+1. npm init -y
+
+
+2. npm i @adiwajshing/baileys express qrcode body-parser
+
+
+3. node whatsapp-bot-index.js
+
+
+
+Notes:
+
+This uses the Baileys library which emulates WhatsApp Web. It's intended for personal and development use.
+
+Keep the auth file (auth_info_multi.json) safe; it contains your session.
+
+If you prefer a Twilio-based WhatsApp bot (official API), ask and I can generate that instead. */
+
+
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@adiwajshing/baileys') const pino = require('pino') const express = require('express') const QRCode = require('qrcode') const bodyParser = require('body-parser') const fs = require('fs')
+
+const app = express() app.use(bodyParser.json())
+
+const PORT = process.env.PORT || 3000
+
+async function startBot() { try { const { state, saveCreds } = await useMultiFileAuthState('auth_info')
+
+const { version, isLatest } = await fetchLatestBaileysVersion()
+console.log('Baileys using WA version', version, 'isLatest?', isLatest)
+
+const sock = makeWASocket({
+  logger: pino({ level: 'silent' }),
+  printQRInTerminal: true,
+  auth: state,
+  version
+})
+
+// Save credentials when they update
+sock.ev.on('creds.update', saveCreds)
+
+// Connection updates
+sock.ev.on('connection.update', (update) => {
+  const { connection, lastDisconnect, qr } = update
+  if (qr) {
+    // Serve qr at HTTP endpoint too (base64 PNG)
+    QRCode.toDataURL(qr).then(dataUrl => {
+      // store temporarily
+      fs.writeFileSync('./latest_qr.txt', dataUrl)
+    }).catch(()=>{})
+  }
+
+  if (connection === 'close') {
+    const shouldReconnect = (lastDisconnect && lastDisconnect.error && lastDisconnect.error.output && lastDisconnect.error.output.statusCode !== DisconnectReason.loggedOut)
+    console.log('connection closed due to', lastDisconnect?.error?.output?.statusCode, ', reconnecting?', shouldReconnect)
+    if (shouldReconnect) startBot()
+  } else if (connection === 'open') {
+    console.log('connected')
+  }
+})
+
+// Message handler
+sock.ev.on('messages.upsert', async (m) => {
+  // m: { messages, type }
+  try {
+    const messages = m.messages
+    for (const msg of messages) {
+      if (!msg.message || msg.key && msg.key.remoteJid === 'status@broadcast') continue
+      const jid = msg.key.remoteJid
+      const fromMe = msg.key.fromMe
+      const pushName = msg.pushName || 'Unknown'
+
+      const messageContent = msg.message.conversation || (msg.message.extendedTextMessage && msg.message.extendedTextMessage.text) || ''
+      console.log('incoming message from', jid, 'name:', pushName, 'text:', messageContent)
+
+      // Basic command handling
+      if (messageContent.startsWith('!')) {
+        const parts = messageContent.trim().split(/\s+/)
+        const cmd = parts[0].toLowerCase()
+        const args = parts.slice(1)
+
+        if (cmd === '!ping') {
+          await sock.sendMessage(jid, { text: 'PONG' }, { quoted: msg })
+        } else if (cmd === '!echo') {
+          const reply = args.join(' ') || 'Nothing to echo!'
+          await sock.sendMessage(jid, { text: reply }, { quoted: msg })
+        } else if (cmd === '!help') {
+          await sock.sendMessage(jid, { text: 'Commands:\n!ping - test\n!echo <text> - echo back\n!help - this message' }, { quoted: msg })
+        } else {
+          await sock.sendMessage(jid, { text: `I don't know that command. Send !help` }, { quoted: msg })
+        }
+      } else {
+        // Auto-reply example
+        await sock.sendMessage(jid, { text: `Hi ${pushName}, I received: "${messageContent}"` }, { quoted: msg })
+      }
+    }
+  } catch (err) {
+    console.error('messages.upsert handler error', err)
+  }
+})
+
+// Expose programmatic send endpoint
+app.post('/send', async (req, res) => {
+  // Body: { to: '1234567890@s.whatsapp.net' or '1234567890', message: 'Hello' }
+  try {
+    const { to, message } = req.body
+    if (!to || !message) return res.status(400).json({ ok: false, error: 'to and message required' })
+
+    // normalize 'to' to include @s.whatsapp.net if needed
+    let toJid = to
+    if (!to.includes('@')) toJid = to + '@s.whatsapp.net'
+
+    await sock.sendMessage(toJid, { text: message })
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error('/send error', err)
+    return res.status(500).json({ ok: false, error: err.message })
+  }
+})
+
+// Simple health check
+app.get('/health', (req, res) => res.json({ ok: true }))
+
+// QR endpoint (returns PNG data URL)
+app.get('/qr', (req, res) => {
+  try {
+    if (!fs.existsSync('./latest_qr.txt')) return res.status(404).send('QR not generated yet')
+    const dataUrl = fs.readFileSync('./latest_qr.txt', 'utf8')
+    // return it as an HTML page with the image
+    res.send(`<html><body><h3>Scan QR (valid for pairing)</h3><img src="${dataUrl}" alt="qr"/></body></html>`)
+  } catch (err) {
+    res.status(500).send('error')
+  }
+})
+
+app.listen(PORT, () => console.log('HTTP server running on port', PORT))
+
+} catch (err) { console.error('startBot error', err) } }
+
+startBot()
+
